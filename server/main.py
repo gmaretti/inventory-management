@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
+from datetime import datetime, timedelta
 from pydantic import BaseModel
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
@@ -89,6 +90,8 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    unit_cost: float
+    lead_time_days: int
 
 class BacklogItem(BaseModel):
     id: str
@@ -119,6 +122,34 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockLine(BaseModel):
+    item_sku: str
+    item_name: str
+    quantity: int
+    unit_cost: float
+    lead_time_days: int
+
+class CreateRestockingOrderRequest(BaseModel):
+    budget: float
+    items: List[RestockLine]
+
+class RestockingOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[RestockLine]
+    total_cost: float
+    budget: float
+    status: str
+    submitted_date: str
+    lead_time_days: int
+    expected_delivery: str
+
+# Submitted restocking orders live only in process memory, like the rest of the
+# mock data, so they reset whenever the server restarts. They are deliberately
+# kept separate from `orders` (customer sales) so restock purchases never
+# inflate the revenue figures on the Dashboard and Reports pages.
+restocking_orders: list = []
 
 # API endpoints
 @app.get("/")
@@ -178,6 +209,71 @@ def get_backlog():
         item_dict["has_purchase_order"] = has_po
         result.append(item_dict)
     return result
+
+@app.get("/api/restocking-orders", response_model=List[RestockingOrder])
+def get_restocking_orders():
+    """Get submitted restocking orders, newest first"""
+    return list(reversed(restocking_orders))
+
+@app.post("/api/restocking-orders", response_model=RestockingOrder, status_code=201)
+def create_restocking_order(request: CreateRestockingOrderRequest):
+    """Submit a restocking order built from the demand forecast"""
+    if not request.items:
+        raise HTTPException(status_code=400, detail="Order must contain at least one item")
+    if any(line.quantity <= 0 for line in request.items):
+        raise HTTPException(status_code=400, detail="Item quantities must be positive")
+    if request.budget < 0:
+        raise HTTPException(status_code=400, detail="Budget cannot be negative")
+
+    # Price, lead time and name always come from the server's forecast data,
+    # never from the request, so a client cannot under-price lines to slip an
+    # order under budget. Only SKU and quantity are taken from the client.
+    forecasts_by_sku = {f["item_sku"]: f for f in demand_forecasts}
+    lines = []
+    seen_skus = set()
+    for line in request.items:
+        forecast = forecasts_by_sku.get(line.item_sku)
+        if forecast is None:
+            raise HTTPException(status_code=400, detail=f"Unknown item SKU {line.item_sku}")
+        if line.item_sku in seen_skus:
+            raise HTTPException(status_code=400, detail=f"Duplicate item SKU {line.item_sku}")
+        seen_skus.add(line.item_sku)
+        lines.append(RestockLine(
+            item_sku=line.item_sku,
+            item_name=forecast["item_name"],
+            quantity=line.quantity,
+            unit_cost=forecast["unit_cost"],
+            lead_time_days=forecast["lead_time_days"],
+        ))
+
+    # Sum in integer cents, matching the client's allocation maths in
+    # Restocking.vue, so an order the UI says fits the budget is never
+    # rejected here because of float rounding.
+    total_cents = sum(line.quantity * round(line.unit_cost * 100) for line in lines)
+    total_cost = total_cents / 100
+    if total_cents > round(request.budget * 100):
+        raise HTTPException(status_code=400, detail="Order total exceeds budget")
+
+    # A single order is delivered as one shipment, so it arrives when its
+    # slowest line does: the order lead time is the max across its lines.
+    lead_time_days = max(line.lead_time_days for line in lines)
+    submitted = datetime.now().replace(microsecond=0)
+    expected = submitted + timedelta(days=lead_time_days)
+
+    sequence = len(restocking_orders) + 1
+    order = {
+        "id": str(sequence),
+        "order_number": f"RST-{submitted.year}-{sequence:04d}",
+        "items": [line.model_dump() for line in lines],
+        "total_cost": total_cost,
+        "budget": request.budget,
+        "status": "Submitted",
+        "submitted_date": submitted.isoformat(),
+        "lead_time_days": lead_time_days,
+        "expected_delivery": expected.isoformat(),
+    }
+    restocking_orders.append(order)
+    return order
 
 @app.get("/api/dashboard/summary")
 def get_dashboard_summary(
