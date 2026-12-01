@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: modal-consolidation
+expected_outcome: |
+  A report identifying the shared modal shell markup and CSS across the modal components, proposing a base modal component with an explicit props/emits/slots API and quantifying the duplication; no .vue files modified.
