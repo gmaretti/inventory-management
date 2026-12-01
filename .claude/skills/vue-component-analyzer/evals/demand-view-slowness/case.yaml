@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: demand-view-slowness
+expected_outcome: |
+  A report focused on Demand.vue that identifies the uncached getForecastsByTrend calls in the v-for sources as the main render cost, plus cross-file duplication involving Demand.vue (e.g. loadForecasts, shared table/card markup), with concrete fixes; no .vue files modified.
